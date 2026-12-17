@@ -1,5 +1,7 @@
 from datetime import datetime
+import re
 import pandas as pd
+import pdfplumber
 import psycopg2
 import streamlit as st
 
@@ -39,7 +41,7 @@ def get_conn():
   c.execute(
       "CREATE TABLE IF NOT EXISTS pedidos (id SERIAL PRIMARY KEY, cliente_id"
       " INTEGER, fecha TEXT, dia_entrega TEXT, tipo_factura TEXT, neto REAL,"
-      " iva REAL, total REAL, costo_total REAL)"
+      " iva REAL, total REAL, costo_total REAL, detalle_resumen TEXT)"
   )
   c.execute(
       "CREATE TABLE IF NOT EXISTS cuenta_corriente (id SERIAL PRIMARY KEY,"
@@ -50,10 +52,134 @@ def get_conn():
       "CREATE TABLE IF NOT EXISTS gastos (id SERIAL PRIMARY KEY, fecha TEXT,"
       " categoria TEXT, descripcion TEXT, monto REAL)"
   )
+  c.execute(
+      "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS detalle_resumen TEXT"
+  )
   return conn
 
 
 conn = get_conn()
+
+
+def limpiar_importe_ar(valor):
+  if pd.isna(valor):
+    return 0.0
+  if isinstance(valor, (int, float)):
+    return float(valor)
+  txt = str(valor).replace("$", "").strip()
+  if "," in txt and "." in txt:
+    txt = txt.replace(".", "").replace(",", ".")
+  elif "," in txt:
+    txt = txt.replace(",", ".")
+  try:
+    return float(txt)
+  except ValueError:
+    return 0.0
+
+
+def analizar_resumen_pdf_bbva(archivo_pdf):
+  creditos_clientes = []
+  pagos_proveedores = []
+  gastos_bancarios = []
+
+  anio_actual = datetime.now().strftime("%Y")
+  patron_fecha = re.compile(r"^(\d{2}/\d{2}(?:/\d{2,4})?)")
+  patron_montos = re.compile(r"-?\d{1,3}(?:\.\d{3})*,\d{2}")
+  patron_cuit = re.compile(r"\b(\d{2}-?\d{8}-?\d)\b")
+
+  palabras_impuestos = [
+      "COMISION",
+      "COMISIÓN",
+      "IMP.",
+      "IMPUESTO",
+      "LEY 25.413",
+      "LEY 25413",
+      "IVA ",
+      "PERCEP",
+      "IIBB",
+      "ING. BRUTOS",
+      "SIRCREB",
+      "SELLOS",
+      "MANTENIMIENTO",
+      "CARGO ",
+  ]
+  palabras_proveedores = [
+      "PAGO A PROVEEDORES",
+      "PAGO PROVEEDORES",
+      "TRANSF. A TERCEROS",
+      "TRANSFERENCIA EMITIDA",
+      "DEBITO TRANSFERENCIA",
+      "DÉBITO TRANSFERENCIA",
+      "PAGOS AFIP",
+      "VEP ",
+  ]
+  palabras_ignorar = [
+      "SALDO ANTERIOR",
+      "SALDO FINAL",
+      "TRANSPORTE",
+      "TOTAL ",
+  ]
+
+  with pdfplumber.open(archivo_pdf) as pdf:
+    for page in pdf.pages:
+      texto = page.extract_text() or ""
+      lineas = texto.split("\n")
+      i = 0
+      while i < len(lineas):
+        linea = lineas[i].strip()
+        m_fecha = patron_fecha.match(linea)
+        montos = patron_montos.findall(linea)
+
+        if m_fecha and montos:
+          fecha_raw = m_fecha.group(1)
+          fecha_fmt = (
+              f"{fecha_raw}/{anio_actual}" if len(fecha_raw) == 5 else fecha_raw
+          )
+
+          detalle = linea
+          if (
+              i + 1 < len(lineas)
+              and not patron_fecha.match(lineas[i + 1].strip())
+              and not patron_montos.findall(lineas[i + 1])
+          ):
+            detalle += " " + lineas[i + 1].strip()
+            i += 1
+
+          det_up = detalle.upper()
+          if any(p in det_up for p in palabras_ignorar):
+            i += 1
+            continue
+
+          importe = abs(limpiar_importe_ar(montos[0]))
+          if importe <= 0:
+            i += 1
+            continue
+
+          m_cuit = patron_cuit.search(detalle)
+          cuit_encontrado = re.sub(r"\D", "", m_cuit.group(1)) if m_cuit else ""
+
+          desc_limpia = patron_fecha.sub("", detalle).strip()
+          for m in montos:
+            desc_limpia = desc_limpia.replace(m, "").strip()
+
+          item = {
+              "fecha": fecha_fmt,
+              "descripcion": desc_limpia,
+              "cuit": cuit_encontrado,
+              "importe": importe,
+          }
+
+          es_negativo = montos[0].startswith("-")
+          if any(p in det_up for p in palabras_impuestos):
+            gastos_bancarios.append(item)
+          elif any(p in det_up for p in palabras_proveedores) or es_negativo:
+            pagos_proveedores.append(item)
+          else:
+            creditos_clientes.append(item)
+        i += 1
+
+  return creditos_clientes, pagos_proveedores, gastos_bancarios
+
 
 st.sidebar.title("Sistema Contable")
 st.sidebar.caption("Resp. Inscripto | Banco BBVA")
@@ -92,9 +218,13 @@ if opcion.startswith("1"):
   st.subheader(f"Total por Cobrar en Calle: ${deuda:,.2f}")
 
 elif opcion.startswith("2"):
-  st.title("Pedidos y Reparto")
+  st.title("Pedidos y Reparto (Múltiples Quesos)")
   clientes = pd.read_sql_query("SELECT * FROM clientes", conn)
   productos = pd.read_sql_query("SELECT * FROM productos", conn)
+
+  if "carrito" not in st.session_state:
+    st.session_state.carrito = []
+
   if clientes.empty or productos.empty:
     st.warning(
         "Primero cargá al menos 1 cliente (opción 4) y 1 queso (opción 3)."
@@ -107,164 +237,76 @@ elif opcion.startswith("2"):
         format_func=lambda x: clientes[clientes["id"] == x]["nombre"].values[0],
     )
     dia_ent = c2.selectbox("Día de Reparto", ["Jueves", "Viernes"])
-    prod_id = st.selectbox(
-        "Queso",
+
+    st.subheader("Agregar quesos al pedido")
+    col_p1, col_p2, col_p3, col_p4 = st.columns([3, 1, 1, 1])
+    prod_id = col_p1.selectbox(
+        "Variedad de Queso",
         productos["id"],
         format_func=lambda x: (
             f"{productos[productos['id']==x]['nombre'].values[0]} (Stock:"
             f" {productos[productos['id']==x]['stock_kg'].values[0]} kg)"
         ),
     )
-    c3, c4 = st.columns(2)
-    hormas = c3.number_input("Hormas", min_value=1, step=1)
-    kilos = c4.number_input("Kilos Reales", min_value=0.1, step=0.1)
-    if st.button("Confirmar Pedido", type="primary"):
+    hormas = col_p2.number_input("Hormas", min_value=1, step=1)
+    kilos = col_p3.number_input("Kilos Reales", min_value=0.1, step=0.1)
+
+    if col_p4.button("Agregar ítem"):
       p = productos[productos["id"] == prod_id].iloc[0]
-      cl = clientes[clientes["id"] == cli_id].iloc[0]
       if kilos > p["stock_kg"]:
         st.error("Stock insuficiente.")
       else:
-        neto = round(float(p["precio_kg"]) * kilos, 2)
-        iva = round(neto * (float(p["alicuota_iva"]) / 100), 2)
-        tot = round(neto + iva, 2)
-        costo_t = round(float(p["costo_kg"]) * kilos, 2)
+        neto_item = round(float(p["precio_kg"]) * kilos, 2)
+        iva_item = round(neto_item * (float(p["alicuota_iva"]) / 100), 2)
+        st.session_state.carrito.append({
+            "prod_id": int(prod_id),
+            "nombre": p["nombre"],
+            "hormas": int(hormas),
+            "kilos": float(kilos),
+            "neto": neto_item,
+            "iva": iva_item,
+            "total": round(neto_item + iva_item, 2),
+            "costo": round(float(p["costo_kg"]) * kilos, 2),
+        })
+
+    if st.session_state.carrito:
+      df_car = pd.DataFrame(st.session_state.carrito)
+      st.dataframe(
+          df_car[["nombre", "hormas", "kilos", "neto", "iva", "total"]],
+          use_container_width=True,
+      )
+      tot_ped = df_car["total"].sum()
+      st.write(f"**Total del Pedido (IVA incluido): ${tot_ped:,.2f}**")
+
+      b1, b2 = st.columns(2)
+      if b1.button("Confirmar Pedido Completo", type="primary"):
+        cl = clientes[clientes["id"] == cli_id].iloc[0]
         tfac = "A" if cl["condicion_iva"] == "RI" else "B"
         fecha = datetime.now().strftime("%Y-%m-%d")
+        resumen_txt = ", ".join(
+            [f"{r['nombre']} ({r['kilos']}kg)" for r in st.session_state.carrito]
+        )
         cur = conn.cursor()
         cur.execute(
             "INSERT INTO pedidos (cliente_id, fecha, dia_entrega, tipo_factura,"
-            " neto, iva, total, costo_total) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
-            " RETURNING id",
-            (int(cli_id), fecha, dia_ent, tfac, neto, iva, tot, costo_t),
+            " neto, iva, total, costo_total, detalle_resumen) VALUES"
+            " (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+            (
+                int(cli_id),
+                fecha,
+                dia_ent,
+                tfac,
+                round(float(df_car["neto"].sum()), 2),
+                round(float(df_car["iva"].sum()), 2),
+                round(float(tot_ped), 2),
+                round(float(df_car["costo"].sum()), 2),
+                resumen_txt,
+            ),
         )
         pid = cur.fetchone()[0]
-        cur.execute(
-            "UPDATE productos SET stock_kg = stock_kg - %s, stock_hormas ="
-            " stock_hormas - %s WHERE id = %s",
-            (kilos, hormas, int(prod_id)),
-        )
-        cur.execute(
-            "INSERT INTO cuenta_corriente (cliente_id, fecha, concepto,"
-            " referencia_banco, monto) VALUES (%s,%s,%s,%s,%s)",
-            (int(cli_id), fecha, f"Pedido {tfac} #{pid}", "-", tot),
-        )
-        st.success(f"Pedido #{pid} guardado. Factura {tfac} por ${tot:,.2f}")
-  st.divider()
-  dia_f = st.radio("Ver Reparto:", ["Jueves", "Viernes"], horizontal=True)
-  df_r = pd.read_sql_query(
-      "SELECT p.id AS Nro, c.nombre AS Cliente, c.direccion AS Direccion,"
-      " c.telefono AS WhatsApp, p.tipo_factura AS Fac, p.total AS Total FROM"
-      " pedidos p JOIN clientes c ON p.cliente_id = c.id WHERE p.dia_entrega ="
-      f" '{dia_f}'",
-      conn,
-  )
-  st.dataframe(df_r, use_container_width=True)
-
-elif opcion.startswith("3"):
-  st.title("Stock de Quesos")
-  c1, c2, c3 = st.columns(3)
-  cod = c1.text_input("Código")
-  nom = c2.text_input("Nombre del Queso")
-  ali = c3.selectbox("IVA %", [21.0, 10.5])
-  c4, c5, c6, c7 = st.columns(4)
-  costo = c4.number_input("Costo por Kg", min_value=0.0, step=100.0)
-  precio = c5.number_input("Precio Venta Neto Kg", min_value=0.0, step=100.0)
-  kg = c6.number_input("Kilos", min_value=0.0, step=1.0)
-  hormas = c7.number_input("Hormas", min_value=0, step=1)
-  if st.button("Guardar Queso", type="primary"):
-    if nom:
-      cur = conn.cursor()
-      cur.execute(
-          "INSERT INTO productos (codigo, nombre, costo_kg, precio_kg,"
-          " alicuota_iva, stock_kg, stock_hormas) VALUES"
-          " (%s,%s,%s,%s,%s,%s,%s)",
-          (cod, nom, costo, precio, ali, kg, hormas),
-      )
-      st.success("Queso guardado.")
-  st.dataframe(
-      pd.read_sql_query("SELECT * FROM productos", conn),
-      use_container_width=True,
-  )
-
-elif opcion.startswith("4"):
-  st.title("Clientes y Cuentas Corrientes")
-  c1, c2, c3 = st.columns(3)
-  nom = c1.text_input("Nombre / Razón Social")
-  cuit = c2.text_input("CUIT (sin guiones)")
-  iva = c3.selectbox("Condición IVA", ["RI", "Monotributo", "Consumidor Final"])
-  c4, c5, c6 = st.columns(3)
-  tel = c4.text_input("WhatsApp (ej: 54911...)")
-  dire = c5.text_input("Dirección")
-  dia = c6.selectbox("Día Reparto", ["Jueves", "Viernes"])
-  if st.button("Guardar Cliente", type="primary"):
-    if nom:
-      cur = conn.cursor()
-      cur.execute(
-          "INSERT INTO clientes (nombre, cuit, condicion_iva, telefono,"
-          " direccion, dia_reparto) VALUES (%s,%s,%s,%s,%s,%s)",
-          (nom, cuit, iva, tel, dire, dia),
-      )
-      st.success(f"Cliente {nom} guardado.")
-  df_cl = pd.read_sql_query("SELECT * FROM clientes", conn)
-  st.dataframe(df_cl, use_container_width=True)
-  if not df_cl.empty:
-    st.divider()
-    sel_c = st.selectbox(
-        "Ver Cuenta Corriente de:",
-        df_cl["id"],
-        format_func=lambda x: df_cl[df_cl["id"] == x]["nombre"].values[0],
-    )
-    df_m = pd.read_sql_query(
-        "SELECT fecha, concepto, referencia_banco, monto FROM cuenta_corriente"
-        f" WHERE cliente_id = {sel_c}",
-        conn,
-    )
-    if not df_m.empty:
-      df_m["Saldo"] = df_m["monto"].cumsum()
-      st.dataframe(df_m, use_container_width=True)
-      st.metric("Saldo Actual", f"${df_m['monto'].sum():,.2f}")
-
-elif opcion.startswith("5"):
-  st.title("Transferencias Banco BBVA")
-  df_cl = pd.read_sql_query("SELECT id, nombre FROM clientes", conn)
-  if not df_cl.empty:
-    c1, c2, c3 = st.columns(3)
-    cli_p = c1.selectbox(
-        "Cliente",
-        df_cl["id"],
-        format_func=lambda x: df_cl[df_cl["id"] == x]["nombre"].values[0],
-    )
-    monto_p = c2.number_input("Monto Transferido", min_value=0.0)
-    ref_p = c3.text_input("Nro Operación BBVA")
-    if st.button("Acreditar Pago", type="primary"):
-      fecha = datetime.now().strftime("%Y-%m-%d")
-      cur = conn.cursor()
-      cur.execute(
-          "INSERT INTO cuenta_corriente (cliente_id, fecha, concepto,"
-          " referencia_banco, monto) VALUES (%s,%s,%s,%s,%s)",
-          (int(cli_p), fecha, "Transferencia BBVA", ref_p, -abs(monto_p)),
-      )
-      st.success("Pago acreditado.")
-
-elif opcion.startswith("6"):
-  st.title("Control de Gastos")
-  c1, c2, c3 = st.columns(3)
-  cat = c1.selectbox(
-      "Categoría",
-      ["Combustible / Flete", "Impuestos", "Energía", "Sueldos", "Otros"],
-  )
-  desc = c2.text_input("Detalle")
-  monto = c3.number_input("Importe", min_value=0.0)
-  if st.button("Registrar Gasto", type="primary"):
-    fecha = datetime.now().strftime("%Y-%m-%d")
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO gastos (fecha, categoria, descripcion, monto) VALUES"
-        " (%s,%s,%s,%s)",
-        (fecha, cat, desc, monto),
-    )
-    st.success("Gasto registrado.")
-  st.dataframe(
-      pd.read_sql_query("SELECT * FROM gastos ORDER BY id DESC", conn),
-      use_container_width=True,
-  )
+        for item in st.session_state.carrito:
+          cur.execute(
+              "UPDATE productos SET stock_kg = stock_kg - %s, stock_hormas ="
+              " stock_hormas - %s WHERE id = %s",
+              (item["kilos"], item["hormas"], item["prod_id"]),
+          )
