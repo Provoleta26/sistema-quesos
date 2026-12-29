@@ -419,5 +419,159 @@ elif opcion == "5 - Banco BBVA":
         for _, r in df_cl.iterrows():
           cid = int(r["id"])
           opciones_cli[cid] = f"{r['nombre']} (CUIT: {r['cuit']})"
-          c_dig = "".join(filter(str.isdigit, str(r["cuit"] or "")))
+                    c_dig = "".join(filter(str.isdigit, str(r["cuit"] or "")))
+          if len(c_dig) == 11:
+            mapa_cuit[c_dig] = cid
+        seleccionados = []
+        for idx, item in enumerate(creditos):
+          match_id = mapa_cuit.get(item["cuit"], 0)
+          if match_id == 0:
+            desc_up = item["descripcion"].upper()
+            for _, r in df_cl.iterrows():
+              nom_up = str(r["nombre"]).strip().upper()
+              if len(nom_up) >= 4 and nom_up in desc_up:
+                match_id = int(r["id"])
+                break
+          duplicado = False
+          if not df_ya.empty:
+            dup_c = df_ya[
+                (df_ya["fecha"] == item["fecha"])
+                & ((df_ya["monto"].abs() - item["importe"]).abs() < 0.5)
+            ]
+            if not dup_c.empty:
+              duplicado = True
+          c1, c2, c3, c4 = st.columns([1.2, 3.8, 1.5, 2.5])
+          c1.write(item["fecha"])
+          c2.write(
+              f"{item['descripcion']} ⚠️ (Ya acreditado)"
+              if duplicado
+              else item["descripcion"]
+          )
+          c3.write(f"**${item['importe']:,.2f}**")
+          keys_l = list(opciones_cli.keys())
+          def_idx = 0 if duplicado else keys_l.index(match_id)
+          cli_el = c4.selectbox(
+              "Asignar",
+              keys_l,
+              index=def_idx,
+              format_func=lambda x: opciones_cli[x],
+              key=f"pdf_cli_{idx}",
+              label_visibility="collapsed",
+          )
+          if cli_el != 0:
+            seleccionados.append((cli_el, item))
+        if seleccionados and st.button(
+            f"Acreditar {len(seleccionados)} Cobros en Cuenta Corriente",
+            type="primary",
+        ):
+          cur = conn.cursor()
+          for cid, it in seleccionados:
+            cur.execute(
+                "INSERT INTO cuenta_corriente (cliente_id, fecha, concepto,"
+                " referencia_banco, monto) VALUES (%s,%s,%s,%s,%s)",
+                (
+                    int(cid),
+                    it["fecha"],
+                    "Transferencia BBVA (PDF)",
+                    it["descripcion"][:35],
+                    -abs(it["importe"]),
+                ),
+            )
+          st.success(f"Se acreditaron {len(seleccionados)} cobros.")
+          st.rerun()
+    with tab_imp:
+      if not impuestos:
+        st.info("No se detectaron comisiones ni impuestos bancarios.")
+      else:
+        df_imp = pd.DataFrame(impuestos)
+        st.dataframe(
+            df_imp[["fecha", "descripcion", "importe"]],
+            use_container_width=True,
+        )
+        st.metric(
+            "Total Comisiones e Impuestos", f"${df_imp['importe'].sum():,.2f}"
+        )
+        if st.button(
+            "Enviar Todos a Gastos (Impuestos y Bancarios)", type="primary"
+        ):
+          cur = conn.cursor()
+          for it in impuestos:
+            cur.execute(
+                "INSERT INTO gastos (fecha, categoria, descripcion, monto)"
+                " VALUES (%s,%s,%s,%s)",
+                (
+                    it["fecha"],
+                    "Impuestos / Bancarios",
+                    it["descripcion"][:50],
+                    float(it["importe"]),
+                ),
+            )
+          st.success(
+              f"Se registraron {len(impuestos)} débitos bancarios en Gastos."
+          )
+          st.rerun()
+    with tab_prov:
+      if not proveedores:
+        st.info("No se detectaron transferencias a proveedores.")
+      else:
+        df_prov = pd.DataFrame(proveedores)
+        st.dataframe(
+            df_prov[["fecha", "descripcion", "cuit", "importe"]],
+            use_container_width=True,
+        )
+        st.metric(
+            "Total Pagado a Proveedores", f"${df_prov['importe'].sum():,.2f}"
+        )
+  st.divider()
+  st.subheader("Registro Manual Rápido de Transferencia")
+  if not df_cl.empty:
+    c1, c2, c3 = st.columns(3)
+    cli_p = c1.selectbox(
+        "Cliente",
+        df_cl["id"],
+        format_func=lambda x: df_cl[df_cl["id"] == x]["nombre"].values[0],
+    )
+    monto_p = c2.number_input("Monto Transferido", min_value=0.0)
+    ref_p = c3.text_input("Nro Operación BBVA")
+    if st.button("Acreditar Pago Manual", type="primary"):
+      fecha = datetime.now().strftime("%Y-%m-%d")
+      cur = conn.cursor()
+      cur.execute(
+          "INSERT INTO cuenta_corriente (cliente_id, fecha, concepto,"
+          " referencia_banco, monto) VALUES (%s,%s,%s,%s,%s)",
+          (int(cli_p), fecha, "Transferencia BBVA", ref_p, -abs(monto_p)),
+      )
+      st.success("Pago acreditado.")
+      st.rerun()
+
+elif opcion == "6 - Gastos":
+  st.title("Control de Gastos")
+  c1, c2, c3 = st.columns(3)
+  cat = c1.selectbox(
+      "Categoría",
+      [
+          "Combustible / Flete",
+          "Impuestos / Bancarios",
+          "Energía",
+          "Sueldos",
+          "Otros",
+      ],
+  )
+  desc = c2.text_input("Detalle")
+  monto = c3.number_input("Importe", min_value=0.0)
+  if st.button("Registrar Gasto", type="primary"):
+    fecha = datetime.now().strftime("%Y-%m-%d")
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO gastos (fecha, categoria, descripcion, monto) VALUES"
+        " (%s,%s,%s,%s)",
+        (fecha, cat, desc, monto),
+    )
+    st.success("Gasto registrado.")
+    st.rerun()
+  st.dataframe(
+      pd.read_sql_query("SELECT * FROM gastos ORDER BY id DESC", conn),
+      use_container_width=True,
+  )
+
 
