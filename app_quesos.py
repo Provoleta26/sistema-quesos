@@ -419,7 +419,7 @@ elif opcion == "5 - Banco BBVA":
         for _, r in df_cl.iterrows():
           cid = int(r["id"])
           opciones_cli[cid] = f"{r['nombre']} (CUIT: {r['cuit']})"
-                    c_dig = "".join(filter(str.isdigit, str(r["cuit"] or "")))
+          c_dig = "".join(filter(str.isdigit, str(r["cuit"] or "")))
           if len(c_dig) == 11:
             mapa_cuit[c_dig] = cid
         seleccionados = []
@@ -573,5 +573,3 @@ elif opcion == "6 - Gastos":
       pd.read_sql_query("SELECT * FROM gastos ORDER BY id DESC", conn),
       use_container_width=True,
   )
-
-
